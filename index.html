@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Vigía de tareas</title>
+<style>
+:root{color-scheme:light;--ink:#1d2430;--y:#ffd23f;--r:#d7263d;--b:#1f5fa8}
+*{box-sizing:border-box;min-width:0}[hidden]{display:none!important}
+body{margin:0;background:#fff;color:var(--ink);font:17px/1.5 system-ui,sans-serif}
+header{background:var(--y);padding:16px 18px}h1{font-size:30px;line-height:1.1;margin:0}header p{margin:4px 0 0}
+main{max-width:720px;margin:auto;padding:16px}
+#cam{position:relative;background:#1d2430;border-radius:10px;overflow:hidden;min-height:220px;touch-action:none}
+video{display:block;width:100%}canvas{position:absolute;inset:0;width:100%;height:100%}
+#estado{padding:12px 16px;margin:12px 0;border-radius:10px;background:#e9edf2;font-size:22px;font-weight:700}
+#estado.escribiendo{background:#d5e6f8;color:#123f73}#estado.alerta{background:var(--r);color:#fff}
+#estado small{display:block;font-size:15px;font-weight:400}
+.nums{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:12px 0}.nums div{font-size:14px}.nums b{display:block;font-size:28px;line-height:1.1;font-variant-numeric:tabular-nums}
+button,input,select,textarea{font:inherit;color:inherit;border-radius:8px;border:1px solid #8b95a3;background:#fff;min-height:46px;padding:8px 14px}
+button{font-weight:600;cursor:pointer}button:disabled{opacity:.5}:focus-visible{outline:3px solid var(--b);outline-offset:2px}
+#ir{width:100%;background:var(--b);border-color:var(--b);color:#fff;font-size:20px;min-height:56px}#ir.on{background:#fff;color:var(--r);border-color:var(--r)}
+.fila{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+label{display:block;margin-top:16px;font-weight:600}label>*{display:block;width:100%;margin-top:4px;font-weight:400}
+h2{font-size:22px;margin:28px 0 0}.nota{font-size:15px;color:#4a5564}
+</style></head><body>
+<header><h1>Vigía de tareas</h1><p>Avisa con la voz cuando se deja de escribir.</p></header>
+<main>
+<div id="cam"><video id="v" playsinline muted></video><canvas id="c"></canvas></div>
+<p class="nota">Arrastre el dedo sobre la imagen para marcar dónde está el cuaderno.</p>
+<div id="estado" role="status">Listo para iniciar</div>
+<button id="ir">Iniciar</button>
+<div class="nums"><div><b id="n1">0:00</b>escribiendo</div><div><b id="n2">0:00</b>tiempo total</div><div><b id="n3">0</b>distracciones</div></div>
+<h2>Ajustes</h2>
+<label>Avisar después de<select id="espera"><option value="5">5 segundos (para probar)</option><option value="15" selected>15 segundos</option><option value="30">30 segundos</option><option value="60">1 minuto</option><option value="120">2 minutos</option></select></label>
+<label>Sensibilidad al movimiento<select id="sens"><option value="alta">Alta: letra pequeña o celular lejos</option><option value="media" selected>Media</option><option value="baja">Baja: si cuenta como escritura una mano quieta</option></select></label>
+<label>Mensaje de voz<textarea id="msg" rows="2" maxlength="160">Oye, vuelve a la tarea. Tú puedes.</textarea></label>
+<div class="fila"><button id="probar">Escuchar aviso</button><button id="grabar">Grabar mi voz</button><button id="borrar" hidden>Quitar grabación</button><button id="girar">Cambiar cámara</button></div>
+<p id="info" class="nota" role="status"></p>
+<p class="nota">El video se analiza en este celular: no se graba ni se envía. Mantenga la pantalla encendida y esta página abierta.</p>
+</main>
+<script src="cerebro.js"></script>
+<script type="module">
+const CDN='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0';
+const MODELO='https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+const $=i=>document.getElementById(i),v=$('v'),c=$('c'),g=c.getContext('2d');
+const lee=(k,d)=>{try{return JSON.parse(localStorage.getItem('vigia.'+k))??d}catch{return d}};
+const pon=(k,x)=>{try{x===null?localStorage.removeItem('vigia.'+k):localStorage.setItem('vigia.'+k,JSON.stringify(x));return true}catch{return false}};
+const cfg={espera:15,sensibilidad:'media',zona:lee('zona',{x:.08,y:.2,w:.84,h:.75})};
+for(const [id,k] of [['espera','espera'],['sens','sensibilidad'],['msg','msg']]){
+  const e=$(id),s=lee(k,null);if(s!==null)e.value=s;
+  const f=()=>{cfg[k]=k==='espera'?+e.value:e.value;pon(k,e.value)};f();e.addEventListener('change',f)}
+let det=null,cer=null,flujo=null,activo=false,lado='environment',candado=null,ultimoT=0,voz=lee('voz',null),grab=null,manos=[];
+const audio=new Audio();
+const TXT={escribiendo:'Escribiendo',mirando:'Observando la mano…',otro:'Movimiento distinto a escribir',quieto:'La mano está quieta',fuera:'La mano está fuera del cuaderno',sin_mano:'No se ve la mano'};
+const reloj=s=>Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0');
+const info=t=>$('info').textContent=t;
+const pinta=(t,sub='',cl='')=>{const e=$('estado');if(e.dataset.k!==t+sub+cl){e.dataset.k=t+sub+cl;e.textContent=t;if(sub){const s=document.createElement('small');s.textContent=sub;e.append(s)}e.className=cl}};
+
+function decir(){
+  if(voz){audio.src=voz;audio.play().catch(hablar)}else hablar()}
+function hablar(){
+  if(!window.speechSynthesis){info('Este navegador no tiene voz. Grabe un mensaje con su voz.');return}
+  speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(cfg.msg||'Vuelve a la tarea');u.lang='es-CO';
+  const vs=speechSynthesis.getVoices();u.voice=vs.find(x=>/^es[-_](CO|MX|US|419)/i.test(x.lang))||vs.find(x=>/^es/i.test(x.lang))||null;
+  speechSynthesis.speak(u)}
+
+async function cargar(){
+  if(det)return;
+  const m=await import(CDN+'/vision_bundle.mjs'),fs=await m.FilesetResolver.forVisionTasks(CDN+'/wasm');
+  const o=d=>({baseOptions:{modelAssetPath:MODELO,delegate:d},runningMode:'VIDEO',numHands:2});
+  try{det=await m.HandLandmarker.createFromOptions(fs,o('GPU'))}catch{det=await m.HandLandmarker.createFromOptions(fs,o('CPU'))}}
+function soltar(){flujo?.getTracks().forEach(t=>t.stop());flujo=null}
+async function camara(){soltar();
+  flujo=await navigator.mediaDevices.getUserMedia({video:{facingMode:lado,width:{ideal:960},height:{ideal:720}},audio:false});
+  v.srcObject=flujo;await v.play()}
+async function pantalla(){try{candado=await navigator.wakeLock?.request('screen')}catch{}}
+
+async function iniciar(){
+  $('ir').disabled=true;pinta('Abriendo la cámara…');
+  // habilita el sonido dentro del toque: los celulares lo exigen
+  if(window.speechSynthesis){const u=new SpeechSynthesisUtterance(' ');u.volume=0;speechSynthesis.speak(u)}
+  if(voz){audio.src=voz;audio.muted=true;audio.play().then(()=>{audio.pause();audio.muted=false}).catch(()=>audio.muted=false)}
+  try{
+    if(!navigator.mediaDevices)throw{name:'SinHttps'};
+    await camara();pinta('Cargando el detector de manos…','La primera vez puede tardar, son unos 20 MB.');await cargar();
+    cer=Cerebro.crear(cfg);activo=true;pantalla();$('ir').textContent='Terminar';$('ir').classList.add('on');requestAnimationFrame(ciclo)
+  }catch(e){soltar();
+    pinta('No se pudo iniciar',{NotAllowedError:'Dé permiso de cámara a esta página en el navegador.',NotFoundError:'No se encontró una cámara.',SinHttps:'La cámara solo funciona si la página se abre con https.'}[e?.name]||'Revise la conexión a internet y vuelva a intentar.');console.error(e)}
+  $('ir').disabled=false}
+function terminar(){activo=false;soltar();candado?.release?.();candado=null;manos=[];dibuja();$('ir').textContent='Iniciar';$('ir').classList.remove('on');
+  pinta('Sesión terminada','El resumen queda abajo hasta que inicie otra.')}
+$('ir').onclick=()=>activo?terminar():iniciar();
+
+function ciclo(ms){
+  if(!activo)return;requestAnimationFrame(ciclo);
+  if(ms-ultimoT<80||v.readyState<2||document.hidden)return; // unas 12 veces por segundo, para no calentar el celular
+  ultimoT=ms;
+  const r=det.detectForVideo(v,ms),usados={};
+  manos=r.landmarks.map((puntos,i)=>{let id=r.handedness[i]?.[0]?.categoryName||'m';if(usados[id])id+='2';usados[id]=1;return{id,puntos}});
+  const s=cer.paso(manos,ms/1000,v.videoWidth/v.videoHeight);
+  if(s.avisar)decir();
+  $('n1').textContent=reloj(s.escribiendo);$('n2').textContent=reloj(s.total);$('n3').textContent=s.distracciones;
+  pinta(TXT[s.estado],s.estado==='escribiendo'?'':'Sin escribir hace '+Math.floor(s.sin)+' s',s.estado==='escribiendo'?'escribiendo':s.avisado?'alerta':'');
+  dibuja()}
+function dibuja(){
+  const W=c.width=c.clientWidth,H=c.height=c.clientHeight,z=cfg.zona;
+  g.strokeStyle='#ffd23f';g.lineWidth=3;g.setLineDash([10,6]);g.strokeRect(z.x*W,z.y*H,z.w*W,z.h*H);g.setLineDash([]);
+  g.fillStyle='#ffd23f';for(const m of manos)for(const p of m.puntos){g.beginPath();g.arc(p.x*W,p.y*H,4,0,7);g.fill()}}
+let ini=null;const pos=e=>{const b=c.getBoundingClientRect(),k=n=>Math.min(1,Math.max(0,n));return{x:k((e.clientX-b.left)/b.width),y:k((e.clientY-b.top)/b.height)}};
+c.onpointerdown=e=>{ini=pos(e);c.setPointerCapture(e.pointerId)};
+c.onpointermove=e=>{if(!ini)return;const p=pos(e),w=Math.abs(p.x-ini.x),h=Math.abs(p.y-ini.y);if(w>.15&&h>.15){cfg.zona={x:Math.min(p.x,ini.x),y:Math.min(p.y,ini.y),w,h};dibuja()}};
+c.onpointerup=c.onpointercancel=()=>{ini=null;pon('zona',cfg.zona)};
+document.addEventListener('visibilitychange',()=>{if(activo&&!document.hidden){cer.pausa();pantalla();v.play().catch(()=>{})}});
+addEventListener('resize',dibuja);dibuja();
+
+$('girar').onclick=async()=>{lado=lado==='environment'?'user':'environment';info(lado==='user'?'Cámara delantera.':'Cámara trasera.');if(activo)try{await camara();cer.pausa()}catch{terminar();info('No se pudo cambiar de cámara.')}};
+$('probar').onclick=decir;
+const verVoz=()=>$('borrar').hidden=!voz;verVoz();
+$('borrar').onclick=()=>{voz=null;pon('voz',null);verVoz();info('Se usará la voz del celular.')};
+$('grabar').onclick=async()=>{
+  if(grab){grab.stop();return}
+  try{const f=await navigator.mediaDevices.getUserMedia({audio:true}),partes=[],r=grab=new MediaRecorder(f);
+    r.ondataavailable=e=>partes.push(e.data);
+    r.onstop=()=>{clearTimeout(tope);f.getTracks().forEach(t=>t.stop());grab=null;$('grabar').textContent='Grabar mi voz';
+      const l=new FileReader();l.onload=()=>{voz=l.result;verVoz();info(pon('voz',voz)?'Grabación guardada en este celular.':'Se usará solo mientras la página esté abierta.')};l.readAsDataURL(new Blob(partes,{type:r.mimeType}))};
+    r.start();const tope=setTimeout(()=>r.state==='recording'&&r.stop(),8000);$('grabar').textContent='Detener grabación';info('Hable ahora. Máximo 8 segundos.')
+  }catch{grab=null;info('No se pudo usar el micrófono. Revise el permiso.')}};
+</script></body></html>
